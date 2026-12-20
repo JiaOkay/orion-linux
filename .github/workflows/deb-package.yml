@@ -1,0 +1,147 @@
+name: Debian Package
+
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - ".github/workflows/deb-package.yml"
+      - "Manifest.cmake"
+      - "CMakeLists.txt"
+      - "CMakePresets.json"
+      - "app/**"
+      - "cmake/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build pkg-config python3 python3-gi \
+            ruby gperf unifdef gettext gobject-introspection gi-docgen \
+            libgtk-4-dev libadwaita-1-dev libcairo2-dev libgcrypt20-dev \
+            libtasn1-6-dev libxml2-dev libsqlite3-dev libsoup-3.0-dev \
+            libxslt1-dev libsecret-1-dev libdrm-dev libgbm-dev libwoff-dev \
+            libmanette-0.2-dev flite1-dev libenchant-2-dev libjxl-dev \
+            libhyphen-dev libavif-dev libsystemd-dev libseccomp-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev libjpeg-dev libbz2-dev \
+            libwebp-dev libcurl4-openssl-dev libssl-dev dpkg-dev patchelf
+
+      - name: Configure release build
+        run: |
+          cmake -S . -B build/deb -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/package-root/usr" \
+            -DENABLE_WEBKIT=ON \
+            -DORION_COMMON_USE_GLIB=ON
+
+      - name: Build browser with WebKit
+        run: cmake --build build/deb --parallel 4
+
+      - name: Assemble Debian package
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_root="$GITHUB_WORKSPACE/package-root"
+          install_root="$package_root/usr"
+          package_name="orion-browser"
+          application_id="com.kagi.Orion.native"
+          version="$(sed -n 's/^set(APPLICATION_VERSION "\(.*\)")/\1/p' Manifest.cmake)"
+
+          cmake --install build/deb
+          test -x "$install_root/bin/oriongtk"
+          rm -rf "$install_root/include" "$install_root/lib/cmake" \
+            "$install_root/lib/pkgconfig" "$install_root/share/pkgconfig"
+
+          for size in 16 32 64 128 256; do
+            install -D "cmake/app_icon_${size}.png" \
+              "$install_root/share/icons/hicolor/${size}x${size}/apps/${application_id}.png"
+          done
+          sed \
+            -e 's|${APPLICATION_SUMMARY}|Orion Web Browser by Kagi|g' \
+            -e 's|${APPLICATION_COMMAND}|oriongtk|g' \
+            -e 's|${APPLICATION_ID}|com.kagi.Orion.native|g' \
+            -e 's|${APPLICATION_NAME}|Orion Beta|g' \
+            cmake/app.desktop.in \
+            > "$install_root/share/applications/${application_id}.desktop"
+          install -D LICENSE "$install_root/share/doc/$package_name/copyright"
+          install -m 0644 NOTICE "$install_root/share/doc/$package_name/NOTICE"
+
+          while IFS= read -r -d '' elf; do
+            if readelf -l "$elf" >/dev/null 2>&1; then
+              lib_relative="$(realpath --relative-to="$(dirname "$elf")" "$install_root/lib")"
+              rpath='$ORIGIN'
+              if [[ "$lib_relative" != "." ]]; then
+                rpath="$rpath:\$ORIGIN/$lib_relative"
+              fi
+              patchelf --set-rpath "$rpath" "$elf"
+            fi
+          done < <(find "$install_root" -type f -print0)
+
+          mapfile -d '' elf_files < <(
+            find "$install_root" -type f -print0 |
+              while IFS= read -r -d '' elf; do
+                if readelf -l "$elf" >/dev/null 2>&1; then
+                  printf '%s\0' "$elf"
+                fi
+              done
+          )
+          mkdir -p debian
+          cat > debian/control <<EOF
+          Source: $package_name
+          Section: web
+          Priority: optional
+          Maintainer: Kagi <support@kagi.com>
+
+          Package: $package_name
+          Architecture: any
+          Description: Orion web browser for Linux
+           A WebKit-based browser with a native GTK4 and libadwaita interface.
+          EOF
+          depends="$(
+            dpkg-shlibdeps -O -x "$package_name" \
+              -l"$install_root/lib" -l"$install_root/lib64" \
+              "${elf_files[@]}" |
+              sed -n 's/^shlibs:Depends=//p'
+          )"
+          test -n "$depends"
+
+          mkdir -p "$package_root/DEBIAN"
+          cat > "$package_root/DEBIAN/control" <<EOF
+          Package: $package_name
+          Version: ${version}-1
+          Architecture: $(dpkg --print-architecture)
+          Maintainer: Kagi <support@kagi.com>
+          Depends: $depends
+          Section: web
+          Priority: optional
+          Description: Orion web browser for Linux
+           A WebKit-based browser with a native GTK4 and libadwaita interface.
+          EOF
+
+          if ldd "$install_root/bin/oriongtk" | grep -q 'not found'; then
+            ldd "$install_root/bin/oriongtk"
+            exit 1
+          fi
+          dpkg-deb --build --root-owner-group "$package_root" \
+            "$GITHUB_WORKSPACE/${package_name}_${version}-1_$(dpkg --print-architecture).deb"
+
+      - name: Upload Debian package
+        uses: actions/upload-artifact@v4
+        with:
+          name: orion-browser-deb
+          path: orion-browser_*.deb
+          if-no-files-found: error
+          retention-days: 14
