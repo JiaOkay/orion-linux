@@ -24,6 +24,28 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Fetch third-party sources
+        run: |
+          fetch_source() {
+            submodule_name="$1"
+            source_path="$2"
+            revision="$3"
+            url="$(git config -f .gitmodules --get "submodule.${submodule_name}.url")"
+            mkdir -p "$(dirname "$source_path")"
+            git init "$source_path"
+            git -C "$source_path" remote add origin "$url"
+            git -C "$source_path" fetch --depth=1 origin "$revision"
+            git -C "$source_path" checkout --detach FETCH_HEAD
+            git -C "$source_path" submodule update --init --recursive --depth 1
+          }
+          fetch_source third_party/WebKit app/src/core_module/third_party/WebKit 605d464c475ba918e824345751c196658a2f742f
+          fetch_source app/third_party/sqlite/sqlite app/src/core_module/third_party/sqlite/sqlite b95bb0a82c5012f260946b043b1b1394f574ae34
+          fetch_source app/third_party/libuv/libuv app/src/core_module/third_party/libuv/libuv a60e2b5593721950ea6ecd54f7da92e72365d653
+          fetch_source app/third_party/libzip/libzip app/src/core_module/third_party/libzip/libzip 8eb397d851c8f6778a3284ff4dee8dd67b446ad0
+          fetch_source app/src/core_module/third_party/zlib app/src/core_module/third_party/zlib 3a4e51569cbdf19726935cd308e69d395d051935
+          fetch_source app/src/core_module/third_party/pugixml app/src/core_module/third_party/pugixml 84812a0084aa45a48b56d2aa15507374b8313b01
+          fetch_source app/src/core_module/third_party/reflect-cpp app/src/core_module/third_party/reflectcpp 8c9670032328ff95fb9fb9c6ff3d8e94c4473554
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
